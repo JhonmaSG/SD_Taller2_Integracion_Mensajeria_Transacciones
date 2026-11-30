@@ -1,11 +1,5 @@
 # Prueba de caída del coordinador `sd-nodo`
 
-**Proyecto:** Sistema de Gestión Distribuida de Recursos de Borde  
-**Asignatura:** Sistemas Distribuidos Modernos  
-**Prueba:** caída controlada del proceso Go `sd-nodo` en VM3  
-**Fecha de ejecución:** completar al realizar la prueba  
-**Responsable:** completar  
-
 ## 1. Objetivo y alcance
 
 Validar que el sistema mantiene la operación cuando se detiene únicamente el proceso Go `sd-nodo` del coordinador inicial, ubicado en VM3. La prueba debe comprobar que el nodo 2 detecta la ausencia de heartbeats, ejecuta una nueva elección Bully, se convierte en coordinador y continúa consumiendo eventos de RabbitMQ.
@@ -656,12 +650,3 @@ La prueba se considera exitosa si se cumplen todos estos criterios:
 14. VM3 se recupera mediante `docker start sd-nodo`, sin reiniciar MongoDB ni RabbitMQ.
 15. Los tres nodos vuelven a estar activos y sus logs muestran la recuperación.
 16. El estado final del coordinador coincide con el comportamiento esperado del algoritmo Bully y queda registrado junto con la hora de convergencia.
-
-## 19. Precauciones
-
-- No borrar el contenedor `sd-nodo` con `docker rm`.
-- No usar `docker compose down` ni `docker compose down -v`.
-- No detener `sd-mongod`, `sd-rabbitmq` ni borrar sus volúmenes.
-- No ejecutar los scripts de partición `aislar.sh` o `reconectar.sh` en esta prueba. Esos scripts corresponden a una prueba diferente de aislamiento de red.
-- No eliminar archivos de bloqueo de `dpkg` ni ejecutar actualizaciones del sistema durante la prueba.
-- Si MongoDB o RabbitMQ ya presentan errores en la verificación inicial, detener la prueba y corregir el entorno antes de inyectar la falla.
