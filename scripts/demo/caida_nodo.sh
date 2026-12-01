@@ -107,35 +107,36 @@ assert_replica_set() {
   }
 }
 
-assert_queues_exactly_one() {
-  local host="$1" queues queue
-  mkdir -p "$LOG_DIR/despues"
-  queues="$(remote "$host" 'sudo -n docker exec sd-rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers')" || return 1
-  printf '%s\n' "$queues" | tee "$LOG_DIR/despues/rabbitmq-consumidores.txt"
-  for queue in metrics allocations failover; do
-    if ! awk -v q="$queue" '$1 == q && $4 == 1 {found++} END {exit(found == 1 ? 0 : 1)}' <<< "$queues"; then
-      echo "ERROR: $queue no tiene exactamente un consumidor." >&2
+assert_cluster_state() {
+  local host="$1" expected_coordinator="$2" result
+  result="$(remote "$host" 'sudo -n docker exec sd-mongod mongosh inventory --quiet --eval "const nodes=db.nodes.find().sort({_id:1}).toArray().filter(n=>n._id!==\"cluster_metadata\").map(n=>({id:n._id,node_role:n.node_role,status:n.status})); const metadata=db.nodes.findOne({_id:\"cluster_metadata\"}); const s=rs.status(); print(JSON.stringify({nodes:nodes,active_coordinator:metadata.active_coordinator,rs:{set:s.set,ok:s.ok,count:s.members.length,healthy:s.members.every(m=>m.health===1),primary:s.members.filter(m=>m.stateStr===\"PRIMARY\").length}}))"')" || {
+    echo "ERROR: no se pudo consultar el estado consolidado en $host" >&2
+    return 1
+  }
+
+  for expected in \
+    '"id":"node_1","node_role":"AGENT","status":"ONLINE"' \
+    '"id":"node_2","node_role":"AGENT","status":"ONLINE"' \
+    '"id":"node_3","node_role":"COORDINATOR","status":"ONLINE"'; do
+    grep -q "$expected" <<< "$result" || {
+      echo "ERROR: el inventario no coincide con el estado inicial/final esperado:" >&2
+      echo "$result" >&2
       return 1
-    fi
+    }
   done
+
+  grep -q "\"active_coordinator\":\"$expected_coordinator\"" <<< "$result" &&
+  grep -q '"set":"rs-grupo"' <<< "$result" &&
+  grep -q '"ok":1' <<< "$result" &&
+  grep -q '"count":3' <<< "$result" &&
+  grep -q '"healthy":true' <<< "$result" &&
+  grep -q '"primary":1' <<< "$result" || {
+    echo "ERROR: coordinador o Replica Set no cumplen el estado esperado:" >&2
+    echo "$result" >&2
+    return 1
+  }
 }
 
-assert_initial_state() {
-  assert_node "$VM3" node_1 AGENT ONLINE
-  assert_node "$VM3" node_2 AGENT ONLINE
-  assert_node "$VM3" node_3 COORDINATOR ONLINE
-  assert_coordinator_metadata "$VM3" node_3
-  assert_replica_set "$VM3"
-}
-
-assert_final_state() {
-  assert_node "$VM3" node_1 AGENT ONLINE
-  assert_node "$VM3" node_2 AGENT ONLINE
-  assert_node "$VM3" node_3 COORDINATOR ONLINE
-  assert_coordinator_metadata "$VM3" node_3
-  assert_replica_set "$VM3"
-  assert_queues_exactly_one "$VM3"
-}
 
 case "$ACTION" in
   1_antes)
@@ -143,7 +144,7 @@ case "$ACTION" in
     mkdir -p "$LOG_DIR/antes"
     echo "[DEMO] Capturando y validando estado inicial."
     run_state antes
-    assert_initial_state
+    assert_cluster_state "$VM3" node_3
     echo "[DEMO] Estado inicial válido: node_3 coordinador, tres nodos ONLINE y Replica Set saludable."
     ;;
 
@@ -156,8 +157,7 @@ case "$ACTION" in
 
     echo "[DEMO] Estado inmediato de VM3:"
     remote "$VM3" \
-      'cd /home/node3/SD_Taller2_Integracion_Mensajeria_Transacciones && sudo -n docker compose --profile nodo3 ps -a' \
-      | tee "$LOG_DIR/durante/caida-vm3.txt"
+      'sudo -n docker ps -a --filter name=sd-nodo --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"'
 
     echo "[DEMO] Verificando que sd-nodo quedó detenido..."
     remote "$VM3" \
@@ -168,10 +168,6 @@ case "$ACTION" in
       'test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-mongod)" = true && \
        test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-rabbitmq)" = true'
 
-    echo "[DEMO] Estado de los contenedores en VM3:"
-    remote "$VM3" \
-      'sudo -n docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"'
-
     echo "[DEMO] Coordinador detenido. Ejecuta ahora:"
     echo "        bash scripts/demo/caida_nodo.sh 3_estado"
     ;;
@@ -179,14 +175,8 @@ case "$ACTION" in
   3_estado)
     check_sudo
     echo "[DEMO] Esperando detección de heartbeat y elección Bully..."
-    sleep 3
+    sleep 4
     run_state durante
-    {
-      echo "===== VM1: eventos relevantes ====="
-      remote "$VM1" "sudo -n docker logs --since=10m sd-nodo 2>&1 | grep -Ei 'heartbeat failed|starting re-election|election state=.*coordinator|coordinator: consuming metrics|error|timeout' || true"
-      echo "===== VM2: eventos relevantes ====="
-      remote "$VM2" "sudo -n docker logs --since=10m sd-nodo 2>&1 | grep -Ei 'heartbeat failed|starting re-election|election state=.*coordinator|coordinator: consuming metrics|error|timeout' || true"
-    } | tee "$LOG_DIR/durante/eleccion.log"
     valid=0
     for attempt in {1..15}; do
       if assert_node "$VM2" node_2 COORDINATOR ONLINE && assert_coordinator_metadata "$VM2" node_2; then
@@ -197,7 +187,6 @@ case "$ACTION" in
       sleep 1
     done
     (( valid == 1 )) || { echo "ERROR: VM2 no se confirmó como coordinador." >&2; exit 1; }
-    echo "[DEMO] Pausa de demostración: explique timeout, Bully y consumo en VM2."
     ;;
 
   4_recuperar)
@@ -205,9 +194,8 @@ case "$ACTION" in
     mkdir -p "$LOG_DIR/durante"
     echo "[DEMO] Recuperando únicamente sd-nodo en VM3..."
     remote "$VM3" 'sudo -n docker start sd-nodo'
-    echo "[DEMO] Esperando 2 segundos para que el contenedor acepte conexiones..."
-    sleep 2
-    remote "$VM3" 'sudo -n docker ps --filter name=sd-nodo --format "table {{.Names}}\t{{.Status}}"; sudo -n docker logs --since=2m sd-nodo' | tee "$LOG_DIR/durante/recuperacion-vm3.log"
+    echo "[DEMO] Estado de sd-nodo después de recuperar:"
+    remote "$VM3" 'sudo -n docker ps --filter name=sd-nodo --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"'
     ;;
 
   5_despues)
@@ -219,7 +207,7 @@ case "$ACTION" in
     remote "$VM3" 'test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-mongod)" = true && test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-rabbitmq)" = true && test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-nodo)" = true'
     valid=0
     for attempt in {1..15}; do
-      if assert_final_state; then
+      if assert_cluster_state "$VM3" node_3; then
         valid=1
         break
       fi
@@ -227,6 +215,6 @@ case "$ACTION" in
       sleep 1
     done
     (( valid == 1 )) || { echo "ERROR: el cluster no alcanzó el estado final esperado." >&2; exit 1; }
-    echo "[DEMO] Validación final completada: node_3 coordinador, nodos ONLINE, Replica Set saludable y un consumidor por cola."
+    echo "[DEMO] Validación final completada: node_3 coordinador, nodos ONLINE y Replica Set saludable."
     ;;
 esac

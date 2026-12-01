@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
-# Captura el estado distribuido con una sesión SSH reutilizable por VM.
+# Captura únicamente la evidencia necesaria para las demostraciones.
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519_vm}"
-# Se evita la multiplexación SSH porque puede dejar sockets inválidos en Git Bash/Windows.
 SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
 
 PHASE="${1:-}"
 SCENARIO="${2:-${DEMO_SCENARIO:-caida-nodo}}"
-KEEP_HISTORY="${KEEP_HISTORY:-0}"
-LOG_SINCE="${LOG_SINCE:-3m}"
-LOG_TAIL="${LOG_TAIL:-60}"
+LOG_SINCE="${LOG_SINCE:-5m}"
+LOG_TAIL="${LOG_TAIL:-100}"
 
 usage() {
   echo "Uso: bash scripts/demo/estado_cluster.sh {antes|durante|despues} [caida-nodo|particion-red]" >&2
@@ -21,98 +19,135 @@ case "$PHASE" in antes|durante|despues) ;; *) usage; exit 64 ;; esac
 case "$SCENARIO" in caida-nodo|particion-red) ;; *) echo "Escenario inválido: $SCENARIO" >&2; exit 64 ;; esac
 [[ -f "$SSH_KEY" ]] || { echo "No existe la llave SSH: $SSH_KEY" >&2; exit 2; }
 if LC_ALL=C grep -q $'\r' "${BASH_SOURCE[0]}"; then
-  echo "ERROR: este script tiene finales CRLF. Conviértalo a LF antes de ejecutarlo." >&2
+  echo "ERROR: este script tiene finales CRLF. Conviértalo a LF." >&2
   exit 2
 fi
 
 OUT_DIR="$ROOT_DIR/evidencias/demo/$SCENARIO/$PHASE"
 mkdir -p "$OUT_DIR"
-if [[ "$KEEP_HISTORY" == "1" ]]; then
-  SUFFIX="-$(date -u +%Y%m%dT%H%M%SZ)"
-else
-  SUFFIX=""
-fi
-SUMMARY="$OUT_DIR/resumen${SUFFIX}.txt"
 
 NODES=(
-  "node1@100.110.214.118|1|nodo1|/home/node1/SD_Taller2_Integracion_Mensajeria_Transacciones|0"
-  "node2@100.124.47.95|2|nodo2|/home/node2/SD_Taller2_Integracion_Mensajeria_Transacciones|0"
-  "node3@100.88.34.28|3|nodo3|/home/node3/SD_Taller2_Integracion_Mensajeria_Transacciones|1"
+  "node1@100.110.214.118|1|nodo1|/home/node1/SD_Taller2_Integracion_Mensajeria_Transacciones"
+  "node2@100.124.47.95|2|nodo2|/home/node2/SD_Taller2_Integracion_Mensajeria_Transacciones"
+  "node3@100.88.34.28|3|nodo3|/home/node3/SD_Taller2_Integracion_Mensajeria_Transacciones"
 )
 
 log() { printf '[demo][%s] %s\n' "$PHASE" "$*"; }
 
 collect_node() {
-  local spec="$1" user_host node_id profile repo has_rabbit file
-  IFS='|' read -r user_host node_id profile repo has_rabbit <<< "$spec"
-  file="$OUT_DIR/nodo${node_id}${SUFFIX}.log"
+  local spec="$1" user_host node_id profile repo file
+  IFS='|' read -r user_host node_id profile repo <<< "$spec"
+  file="$OUT_DIR/nodo${node_id}.log"
   log "Consultando VM${node_id} (${user_host}) -> $file"
 
-  if ! ssh "${SSH_OPTS[@]}" "$user_host" "sudo -n true" >/dev/null 2>&1; then
-    echo "ERROR: SSH o sudo sin contraseña no disponible en $user_host" | tee "$file" >&2
-    return 1
-  fi
-
-  ssh "${SSH_OPTS[@]}" "$user_host" "bash -s -- '$repo' '$profile' '$node_id' '$has_rabbit' '$PHASE' '$LOG_SINCE' '$LOG_TAIL'" >"$file" 2>&1 <<'REMOTE'
+  if ssh "${SSH_OPTS[@]}" "$user_host" \
+    "bash -s -- '$repo' '$profile' '$node_id' '$PHASE' '$LOG_SINCE' '$LOG_TAIL' '$SCENARIO'" \
+    >"$file" 2>&1 <<'REMOTE'
 set +e
 REPO="$1"
 PROFILE="$2"
 NODE_ID="$3"
-HAS_RABBIT="$4"
-PHASE="$5"
-LOG_SINCE="$6"
-LOG_TAIL="$7"
+PHASE="$4"
+LOG_SINCE="$5"
+LOG_TAIL="$6"
+SCENARIO="$7"
+
+if ! sudo -n true >/dev/null 2>&1; then
+  echo "ERROR: sudo sin contraseña disponible en $(hostname)"
+  exit 3
+fi
+
+section() { echo; echo "===== $1 ====="; }
 
 echo "===== DEMO CLUSTER ====="
 echo "fase=$PHASE fecha_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "node_id=$NODE_ID hostname=$(hostname)"
-echo "===== TAILSCALE ====="
-if command -v tailscale >/dev/null 2>&1; then
-  tailscale ip -4
-  tailscale status
+
+if [[ "$SCENARIO" == "caida-nodo" ]]; then
+  section "DOCKER PS"
+  sudo -n docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+
+  section "LOG SD-NODO"
+  sudo -n docker logs --timestamps --since="$LOG_SINCE" --tail="$LOG_TAIL" sd-nodo 2>&1 || true
+
+  section "MONGODB REPLICA SET"
+  sudo -n docker exec sd-mongod mongosh --quiet --eval \
+    "rs.status().members.map(m => ({name:m.name,state:m.stateStr,health:m.health}))" 2>&1 || true
+
+  section "INVENTARIO"
+  sudo -n docker exec sd-mongod mongosh inventory --quiet --eval \
+    "db.nodes.find().sort({_id:1}).pretty()" 2>&1 || true
+
+elif [[ "$SCENARIO" == "particion-red" && "$PHASE" == "antes" ]]; then
+  section "TAILSCALE"
+  if command -v tailscale >/dev/null 2>&1; then
+    tailscale ip -4
+  else
+    echo "tailscale: no instalado"
+  fi
+
+  section "IPTABLES ANTES"
+  if [[ "$NODE_ID" == "1" ]]; then
+    sudo -n iptables -L PARTITION -n -v 2>&1 || true
+  else
+    echo "Las reglas PARTITION se verifican en VM1"
+  fi
+
+  section "LOG SD-NODO"
+  sudo -n docker logs --timestamps --since="$LOG_SINCE" --tail="$LOG_TAIL" sd-nodo 2>&1 || true
+
+  section "MONGODB REPLICA SET"
+  sudo -n docker exec sd-mongod mongosh --quiet --eval \
+    "rs.status().members.map(m => ({name:m.name,state:m.stateStr,health:m.health}))" 2>&1 || true
+
+  section "INVENTARIO"
+  sudo -n docker exec sd-mongod mongosh inventory --quiet --eval \
+    "db.nodes.find().sort({_id:1}).pretty()" 2>&1 || true
+
 else
-  echo "tailscale: no instalado"
-fi
+  if [[ "$SCENARIO" == "particion-red" && "$PHASE" == "durante" ]]; then
+    section "IPTABLES DURANTE"
+    if [[ "$NODE_ID" == "1" ]]; then
+      sudo -n iptables -L PARTITION -n 2>&1 | grep -E 'Chain PARTITION|DROP' || true
+    else
+      echo "Las reglas PARTITION se verifican en VM1"
+    fi
+  elif [[ "$SCENARIO" == "particion-red" && "$PHASE" == "despues" ]]; then
+    section "IPTABLES DESPUES"
+    if [[ "$NODE_ID" != "1" ]]; then
+      echo "Las reglas PARTITION se verifican en VM1"
+    elif sudo -n iptables -L PARTITION -n 2>/dev/null | grep -q DROP; then
+      echo "ERROR: todavía existen reglas DROP en PARTITION"
+    else
+      echo "Sin reglas DROP: partición retirada"
+    fi
+  fi
 
-echo "===== DOCKER ====="
-sudo -n systemctl is-active docker
-echo "===== COMPOSE ====="
-cd "$REPO" && sudo -n docker compose --profile "$PROFILE" ps -a
-echo "===== CONTENEDORES ====="
-sudo -n docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
-echo "===== PUERTOS ====="
-sudo -n ss -lntp 2>/dev/null | grep -E ':(5000|27017|5672|15672)\b' || true
+  section "LOG SD-NODO"
+  sudo -n docker logs --timestamps --since="$LOG_SINCE" --tail="$LOG_TAIL" sd-nodo 2>&1 || true
 
-echo "===== VARIABLES EFECTIVAS DE SD-NODO ====="
-sudo -n docker inspect sd-nodo --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -E '^(NODE_ID|NODE_HOST|PEERS|RABBITMQ_URL|TIMEOUT_MS|HEARTBEAT_MS)=' || true
+  section "MONGODB REPLICA SET"
+  sudo -n docker exec sd-mongod mongosh --quiet --eval \
+    "rs.status().members.map(m => ({name:m.name,state:m.stateStr,health:m.health}))" 2>&1 || true
 
-echo "===== LOG SD-NODO ====="
-sudo -n docker logs --timestamps --since="$LOG_SINCE" --tail="$LOG_TAIL" sd-nodo 2>&1 || true
+  section "INVENTARIO"
+  sudo -n docker exec sd-mongod mongosh inventory --quiet --eval \
+    "db.nodes.find().sort({_id:1}).pretty()" 2>&1 || true
 
-echo "===== MONGODB REPLICA SET ====="
-sudo -n docker exec sd-mongod mongosh --quiet --eval "rs.status().members.map(m => ({name:m.name,state:m.stateStr,health:m.health,lastHeartbeatMessage:m.lastHeartbeatMessage}))" 2>&1 || true
-echo "===== MONGODB HELLO ====="
-sudo -n docker exec sd-mongod mongosh --quiet --eval "db.adminCommand({hello:1})" 2>&1 || true
-echo "===== INVENTARIO ====="
-sudo -n docker exec sd-mongod mongosh inventory --quiet --eval "db.nodes.find().sort({_id:1}).pretty()" 2>&1 || true
-echo "===== COORDINADOR PERSISTIDO ====="
-sudo -n docker exec sd-mongod mongosh inventory --quiet --eval "db.cluster_metadata.findOne({_id:'cluster_metadata'})" 2>&1 || true
-
-if [[ "$HAS_RABBIT" == "1" ]]; then
-  echo "===== RABBITMQ HEALTH ====="
-  sudo -n docker inspect sd-rabbitmq --format '{{.State.Status}} {{.State.Health.Status}}' 2>&1 || true
-  sudo -n docker exec sd-rabbitmq rabbitmq-diagnostics -q ping 2>&1 || true
-  echo "===== RABBITMQ COLAS ====="
-  sudo -n docker exec sd-rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers 2>&1 || true
-  echo "===== RABBITMQ CONSUMIDORES ====="
-  sudo -n docker exec sd-rabbitmq rabbitmqctl list_consumers 2>&1 || true
-fi
-
-if [[ "$PHASE" == "durante" ]]; then
-  echo "===== IPTABLES PARTITION ====="
-  sudo -n iptables -L PARTITION -n -v 2>&1 || true
+  if [[ "$SCENARIO" == "particion-red" && "$PHASE" == "despues" ]]; then
+    section "COORDINADOR PERSISTIDO"
+    sudo -n docker exec sd-mongod mongosh inventory --quiet --eval \
+      "db.nodes.findOne({_id:'cluster_metadata'})" 2>&1 || true
+  fi
 fi
 REMOTE
+  then
+    :
+  else
+    local status=$?
+    echo "ERROR: la captura SSH falló para $user_host" >>"$file"
+    return "$status"
+  fi
 }
 
 log "Capturando en paralelo: escenario=$SCENARIO fase=$PHASE"
@@ -127,17 +162,11 @@ for pid in "${pids[@]}"; do
   wait "$pid" || failures=$((failures + 1))
 done
 
-{
-  echo "fecha_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "escenario=$SCENARIO"
-  echo "fase=$PHASE"
-  echo "archivos=$OUT_DIR"
-  echo "modo_historial=$KEEP_HISTORY"
-  echo "fallos_captura=$failures"
-} | tee "$SUMMARY"
+printf 'fecha_utc=%s\nescenario=%s\nfase=%s\nfallos_captura=%s\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SCENARIO" "$PHASE" "$failures"
 
 if (( failures > 0 )); then
   echo "ERROR: $failures VM(s) no pudieron ser consultadas. Revise $OUT_DIR" >&2
   exit 1
 fi
-log "Captura completada: $OUT_DIR"
+log "Captura completada: $OUT_DIR/nodo1.log, nodo2.log y nodo3.log"

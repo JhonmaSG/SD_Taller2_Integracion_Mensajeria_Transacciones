@@ -68,7 +68,7 @@ Variables leídas por `internal/adapters/config/env.go`:
 | `LISTEN_ADDRESS` | No | `NODE_HOST:NODE_PORT` | Dirección de escucha, si es distinta del anuncio. |
 | `PEERS` | No | vacío | Lista `<id>@<host>:<port>` separada por comas. Sin el ID no hay prioridad. |
 | `TIMEOUT_MS` | No | `3000` | Límite de cada RPC de elección, de cada heartbeat y del anuncio `COORDINATOR`. También es el tiempo sin heartbeats a partir del cual el coordinador marca un follower como `OFFLINE`. |
-| `HEARTBEAT_MS` | No | `1000` | Periodo del monitor de heartbeats y de la sincronización de registro. |
+| `HEARTBEAT_MS` | No | `3000` | Periodo del monitor de heartbeats y de la sincronización de registro. |
 | `DB_URI` | Sí | — | URI de MongoDB. Para el Replica Set: `?replicaSet=rs-grupo`. |
 | `DB_NAME` | No | `inventory` | Base de datos. |
 | `DB_NODE_COLLECTION` | No | `nodes` | Colección con un documento por nodo. |
@@ -88,7 +88,7 @@ NODE_HOST=100.x.x.1
 NODE_PORT=5000
 PEERS=2@100.x.x.2:5000,3@100.x.x.3:5000
 TIMEOUT_MS=3000
-HEARTBEAT_MS=1000
+HEARTBEAT_MS=3000
 DB_URI=mongodb://100.x.x.1:27017,100.x.x.2:27017,100.x.x.3:27017/?replicaSet=rs-grupo&w=majority&wtimeoutMS=5000&retryWrites=true
 DB_NAME=inventory
 DB_NODE_COLLECTION=nodes

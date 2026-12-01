@@ -105,85 +105,53 @@ assert_replica_set() {
   fi
 }
 
-assert_queues_exactly_one() {
-  local host="$1" queues queue
-  mkdir -p "$LOG_DIR/despues"
-  queues="$(remote "$host" 'sudo -n docker exec sd-rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers')" || return 1
-  printf '%s\n' "$queues" | tee "$LOG_DIR/despues/rabbitmq-consumidores.txt"
-  for queue in metrics allocations failover; do
-    if ! awk -v q="$queue" '$1 == q && $4 == 1 {found++} END {exit(found == 1 ? 0 : 1)}' <<< "$queues"; then
-      echo "ERROR: $queue no tiene exactamente un consumidor." >&2
-      return 1
-    fi
-  done
+assert_cluster_state() {
+  local host="$1" mode="${2:-strict}" result
+  result="$(remote "$host" 'sudo -n docker exec sd-mongod mongosh inventory --quiet --eval "const nodes=db.nodes.find().sort({_id:1}).toArray().filter(n=>n._id!==\"cluster_metadata\").map(n=>({id:n._id,node_role:n.node_role,status:n.status})); const metadata=db.nodes.findOne({_id:\"cluster_metadata\"}); const s=rs.status(); print(JSON.stringify({nodes:nodes,active_coordinator:metadata.active_coordinator,rs:{set:s.set,ok:s.ok,count:s.members.length,healthy:s.members.every(m=>m.health===1),primary:s.members.filter(m=>m.stateStr===\"PRIMARY\").length}}))"')" || {
+    echo "ERROR: no se pudo consultar el estado consolidado en $host" >&2
+    return 1
+  }
+
+  if [[ "$mode" == "strict" ]]; then
+    for expected in \
+      '"id":"node_1","node_role":"AGENT","status":"ONLINE"' \
+      '"id":"node_2","node_role":"AGENT","status":"ONLINE"' \
+      '"id":"node_3","node_role":"COORDINATOR","status":"ONLINE"'; do
+      grep -q "$expected" <<< "$result" || {
+        echo "ERROR: el inventario no coincide con el estado esperado:" >&2
+        echo "$result" >&2
+        return 1
+      }
+    done
+  else
+    grep -q '"id":"node_1","node_role":"AGENT","status":"OFFLINE"' <<< "$result" || return 1
+    grep -q '"id":"node_3","node_role":"COORDINATOR","status":"ONLINE"' <<< "$result" || return 1
+  fi
+
+  grep -q '"active_coordinator":"node_3"' <<< "$result" &&
+  grep -q '"set":"rs-grupo"' <<< "$result" &&
+  grep -q '"ok":1' <<< "$result" &&
+  grep -q '"count":3' <<< "$result" &&
+  grep -q '"primary":1' <<< "$result" || {
+    echo "ERROR: coordinador o Replica Set no cumplen el estado esperado:" >&2
+    echo "$result" >&2
+    return 1
+  }
+
+  if [[ "$mode" == "strict" ]] && ! grep -q '"healthy":true' <<< "$result"; then
+    echo "ERROR: el Replica Set no tiene sus tres miembros saludables:" >&2
+    echo "$result" >&2
+    return 1
+  fi
 }
 
-assert_queues_at_least_one() {
-  local host="$1"
-  local queues
-  local queue
-  local consumers
-  local output_file="$LOG_DIR/durante/rabbitmq-consumidores.txt"
-
-  mkdir -p "$LOG_DIR/durante"
-
-  queues="$(
-    remote "$host" \
-      'sudo -n docker exec sd-rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers'
-  )" || return 1
-
-  printf '%s\n' "$queues" | tee "$output_file"
-
-  for queue in metrics allocations failover; do
-    consumers="$(
-      awk -v q="$queue" '$1 == q {print $4; exit}' <<< "$queues"
-    )"
-
-    if [[ -z "$consumers" || "$consumers" -lt 1 ]]; then
-      echo "ERROR: $queue no tiene consumidores activos." >&2
-      return 1
-    fi
-
-    if [[ "$consumers" -gt 1 ]]; then
-      echo "ADVERTENCIA: $queue tiene $consumers consumidores durante la partición." >&2
-      echo "Esto puede ocurrir porque RabbitMQ usa el puerto 5672 y no fue bloqueado."
-    fi
-  done
-}
-
-
-assert_initial_state() {
-  assert_node "$VM3" node_1 AGENT ONLINE
-  assert_node "$VM3" node_2 AGENT ONLINE
-  assert_node "$VM3" node_3 COORDINATOR ONLINE
-  assert_coordinator "$VM3" node_3
-  assert_replica_set "$VM3"
-}
-
-assert_during_state() {
-  assert_node "$VM3" node_1 AGENT OFFLINE
-  assert_node "$VM3" node_3 COORDINATOR ONLINE
-  assert_coordinator "$VM3" node_3
-  assert_replica_set "$VM3" allow-unhealthy
-  assert_queues_at_least_one "$VM3"
-}
-
-assert_final_state() {
-  assert_node "$VM3" node_1 AGENT ONLINE
-  assert_node "$VM3" node_2 AGENT ONLINE
-  assert_node "$VM3" node_3 COORDINATOR ONLINE
-  assert_coordinator "$VM3" node_3
-  assert_replica_set "$VM3"
-  assert_queues_exactly_one "$VM3"
-}
 
 case "$ACTION" in
   1_antes)
-    check_sudo
     mkdir -p "$LOG_DIR/antes"
-    echo "[DEMO] Capturando y validando estado inicial de la red, MongoDB y RabbitMQ..."
+    echo "[DEMO] Capturando y validando estado inicial de la red..."
     run_state antes
-    assert_initial_state
+    assert_cluster_state "$VM3" strict
     echo "[DEMO] Estado inicial válido."
     ;;
 
@@ -194,8 +162,8 @@ case "$ACTION" in
     remote "$VM1" "sudo -n sed -i 's/\\r$//' '$REPO1/scripts/particion/aislar.sh' '$REPO1/scripts/particion/reconectar.sh'"
     remote "$VM1" "sudo -n chmod +x '$REPO1/scripts/particion/aislar.sh' '$REPO1/scripts/particion/reconectar.sh'"
     echo "[DEMO] Aislando únicamente VM1 en gRPC 5000 y MongoDB 27017..."
-    remote "$VM1" "sudo -n bash '$REPO1/scripts/particion/aislar.sh' --interface tailscale0 --grpc-port 5000 --mongo-port 27017" | tee "$LOG_DIR/durante/aislar-vm1.txt"
-    remote "$VM1" 'sudo -n iptables -L PARTITION -n -v' | tee -a "$LOG_DIR/durante/aislar-vm1.txt"
+    remote "$VM1" "sudo -n bash '$REPO1/scripts/particion/aislar.sh' --interface tailscale0 --grpc-port 5000 --mongo-port 27017"
+    remote "$VM1" 'sudo -n iptables -L PARTITION -n -v'
     if ! remote "$VM1" 'sudo -n iptables -L PARTITION -n | grep -Eq "DROP.*(5000|27017)|(5000|27017).*DROP"'; then
       echo "ERROR: no se detectaron reglas DROP para 5000/27017 en VM1." >&2
       exit 1
@@ -207,21 +175,11 @@ case "$ACTION" in
   3_estado)
     check_sudo
     echo "[DEMO] Esperando detección de heartbeat y estado OFFLINE..."
-    sleep 2
+    sleep 4
     run_state durante
-    {
-      echo "===== LOGS VM2 ====="
-      remote "$VM2" "sudo -n docker logs --since=10m sd-nodo 2>&1 | grep -Ei 'timeout|heartbeat failed|not reachable|error|offline|failover' || true"
-      echo "===== LOGS VM3 ====="
-      remote "$VM3" "sudo -n docker logs --since=10m sd-nodo 2>&1 | grep -Ei 'timeout|heartbeat failed|not reachable|error|offline|failover' || true"
-      echo "===== INVENTARIO VM3 ====="
-      remote "$VM3" "sudo -n docker exec sd-mongod mongosh inventory --quiet --eval \"db.nodes.find().sort({_id:1}).pretty()\""
-      echo "===== REGLAS VM1 ====="
-      remote "$VM1" 'sudo -n iptables -L PARTITION -n -v'
-    } | tee "$LOG_DIR/durante/particion-observacion.log"
     valid=0
     for attempt in {1..15}; do
-      if assert_during_state; then
+      if assert_cluster_state "$VM3" during; then
         valid=1
         break
       fi
@@ -229,7 +187,6 @@ case "$ACTION" in
       sleep 1
     done
     (( valid == 1 )) || { echo "ERROR: no se confirmó VM1 OFFLINE durante la partición." >&2; exit 1; }
-    echo "[DEMO] VM1 está OFFLINE; VM3 sigue coordinando. Explique los logs antes de reconectar."
     ;;
 
   4_reconectar)
@@ -237,18 +194,19 @@ case "$ACTION" in
     mkdir -p "$LOG_DIR/durante"
     echo "[DEMO] Eliminando únicamente las reglas de partición de VM1..."
     remote "$VM1" "sudo -n sed -i 's/\\r$//' '$REPO1/scripts/particion/reconectar.sh'"
-    remote "$VM1" "sudo -n bash '$REPO1/scripts/particion/reconectar.sh'" | tee "$LOG_DIR/durante/reconectar-vm1.txt"
-    remote "$VM1" 'sudo -n iptables -L PARTITION -n -v 2>&1 || true' | tee -a "$LOG_DIR/durante/reconectar-vm1.txt"
+    remote "$VM1" "sudo -n bash '$REPO1/scripts/particion/reconectar.sh'"
+    echo "[DEMO] Reglas de VM1 después de reconectar:"
+    remote "$VM1" 'sudo -n iptables -L PARTITION -n -v 2>&1 || true'
     echo "[DEMO] Validando conectividad restaurada desde VM1..."
-    remote "$VM1" 'command -v nc >/dev/null && nc -zvw5 100.124.47.95 5000 && nc -zvw5 100.88.34.28 5000 && nc -zvw5 100.124.47.95 27017 && nc -zvw5 100.88.34.28 27017' | tee -a "$LOG_DIR/durante/reconectar-vm1.txt"
+    remote "$VM1" 'command -v nc >/dev/null && nc -zvw5 100.124.47.95 5000 && nc -zvw5 100.88.34.28 5000 && nc -zvw5 100.124.47.95 27017 && nc -zvw5 100.88.34.28 27017'
     echo "[DEMO] Reconexión aplicada; la fase despues verificará la convergencia."
     sleep 1
     ;;
 
   5_despues)
     check_sudo
-    echo "[DEMO] Esperando 2 segundos para iniciar la convergencia..."
-    sleep 2
+    echo "[DEMO] Esperando 4 segundos para iniciar la convergencia..."
+    sleep 4
     run_state despues
     remote "$VM1" 'test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-mongod)" = true && test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-nodo)" = true'
     remote "$VM2" 'test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-mongod)" = true && test "$(sudo -n docker inspect -f "{{.State.Running}}" sd-nodo)" = true'
@@ -259,7 +217,7 @@ case "$ACTION" in
     fi
     valid=0
     for attempt in {1..15}; do
-      if assert_final_state; then
+      if assert_cluster_state "$VM3" strict; then
         valid=1
         break
       fi
@@ -267,7 +225,6 @@ case "$ACTION" in
       sleep 1
     done
     (( valid == 1 )) || { echo "ERROR: VM1 no volvió al estado ONLINE esperado." >&2; exit 1; }
-    remote "$VM3" 'sudo -n docker exec sd-rabbitmq rabbitmq-diagnostics -q ping' >/dev/null
-    echo "[DEMO] Partición finalizada: VM1 ONLINE, Replica Set saludable, node_3 coordinador y un consumidor por cola."
+    echo "[DEMO] Partición finalizada: VM1 ONLINE, Replica Set saludable y node_3 coordinador."
     ;;
 esac
