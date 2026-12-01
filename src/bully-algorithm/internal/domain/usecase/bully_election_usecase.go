@@ -278,6 +278,41 @@ func (uc *BullyElectionUseCase) HandleElection(ctx context.Context, candidate mo
 	return true, nil
 }
 
+// ProbeHigherPriority consulta a los nodos de mayor prioridad cuando el nodo
+// local es coordinador. Si alguno responde, el nodo local cede y vuelve a
+// ejecutar Bully, de modo que el nodo superior termine anunciándose como
+// coordinador. Un coordinador que quedó aislado usa esta comprobación al
+// reconectarse para no seguir compitiendo con el coordinador real.
+func (uc *BullyElectionUseCase) ProbeHigherPriority(ctx context.Context) (bool, error) {
+	if ctx == nil {
+		return false, errors.New("context must not be nil")
+	}
+	if !uc.IsLocalCoordinator() {
+		return false, nil
+	}
+
+	local, peers, err := uc.membershipSnapshot()
+	if err != nil {
+		return false, err
+	}
+	higherPriority := filterHigherPriority(local, peers)
+	if len(higherPriority) == 0 {
+		return false, nil
+	}
+	if uc.requestElection(ctx, local, higherPriority) == 0 {
+		return false, nil
+	}
+
+	// Start usa su propio contexto. Reutilizar el de la comprobación podría
+	// expirar durante la nueva ronda y proclamar de nuevo al nodo local.
+	electionContext, cancel := context.WithTimeout(context.Background(), uc.electionTimeout)
+	defer cancel()
+	if _, err := uc.Start(electionContext); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
 // CurrentCoordinator devuelve el coordinador observado actualmente.
 func (uc *BullyElectionUseCase) CurrentCoordinator() (model.Node, bool) {
 	uc.mu.RLock()

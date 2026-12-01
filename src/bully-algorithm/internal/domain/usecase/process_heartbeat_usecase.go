@@ -90,8 +90,16 @@ func (uc *ProcessHeartbeatUseCase) CheckOnce(ctx context.Context) error {
 	}
 
 	result := uc.election.CurrentResult()
-	if result.Coordinator == nil || result.Coordinator.SameIdentity(local) {
+	if result.Coordinator == nil {
 		return nil
+	}
+	if result.Coordinator.SameIdentity(local) {
+		// Sin este sondeo, un coordinador aislado nunca cede tras reconectarse:
+		// ningún nodo superior inicia una elección hacia él.
+		probeContext, cancelProbe := context.WithTimeout(ctx, uc.electionTimeout)
+		defer cancelProbe()
+		_, err := uc.election.ProbeHigherPriority(probeContext)
+		return err
 	}
 
 	heartbeatContext, cancelHeartbeat := context.WithTimeout(ctx, uc.electionTimeout)
