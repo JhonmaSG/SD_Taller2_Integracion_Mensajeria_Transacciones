@@ -31,24 +31,24 @@ El broker RabbitMQ se ejecuta en VM3. La configuración actual utiliza un broker
 ## Arquitectura
 
 ```text
-                  ┌──────────────────────┐
-                  │      RabbitMQ        │
-                  │      VM3 : 5672      │
-                  └──────────┬───────────┘
-                             │ AMQP
-          ┌──────────────────┼─────────────────┐
-          │                  │                 │
-     ┌────▼────┐        ┌────▼────┐       ┌────▼─────┐
-     │  VM1     │       │  VM2    │       │  VM3     │
-     │ node_1   │◄─────►│ node_2  │◄─────►│ node_3   │
-     │ Go       │ gRPC  │ Go      │ gRPC  │ Go       │
-     │ MongoDB  │       │ MongoDB │       │ MongoDB  │
-     └──────────┘       └─────────┘       └────┬─────┘
-                                               │
-                                      ┌─────────▼───────────┐
-                                      │ MongoDB Replica Set │
-                                      │      rs-grupo       │
-                                      └─────────────────────┘
+                              ┌──────────────────────┐
+                              │      RabbitMQ        │
+                                          │      VM3 : 5672      │
+                              └──────────┬───────────┘
+                                         │ AMQP
+                      ┌──────────────────┼─────────────────┐
+                      │                  │                 │
+                 ┌────▼────┐        ┌────▼────┐       ┌────▼─────┐
+                 │  VM1     │       │  VM2    │       │  VM3     │
+                 │ node_1   │◄─────►│ node_2  │◄─────►│ node_3   │
+                 │ Go       │ gRPC  │ Go      │ gRPC  │ Go       │
+                 │ MongoDB  │       │ MongoDB │       │ MongoDB  │
+                 └──────────┘       └─────────┘       └────┬─────┘
+                                                           │
+                                                  ┌─────────▼───────────┐
+                                                  │ MongoDB Replica Set │
+                                                  │      rs-grupo       │
+                                                  └─────────────────────┘
 ```
 
 Los tres nodos ejecutan la misma aplicación Go. El coordinador es un rol dinámico, no un proceso separado.
