@@ -27,3 +27,13 @@ data/
 
 # Binarios compilados
 src/bully-algorithm/dist/
+
+# Evidencias de ejecución generadas automáticamente
+# Conserva la documentación Markdown, pero ignora los logs capturados.
+evidencias/**/*.log
+
+# Salidas generadas por las demostraciones semi-automatizadas
+# Ignora logs y capturas, pero conserva las instrucciones versionadas.
+!evidencias/demo/
+evidencias/demo/*
+!evidencias/demo/instruccionesScript.md

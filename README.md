@@ -1,115 +1,231 @@
-# Sistemas Distribuidos Modernos — Talleres 1 y 2
+# Sistema distribuido de gestión de recursos de borde
 
-Ingeniería en Telemática · Universidad Distrital Francisco José de Caldas
-Docente: Msc. Ing. Óscar Gabriel Espejo Mojica
+Proyecto de **Sistemas Distribuidos Modernos** para gestionar recursos de nodos de borde mediante coordinación distribuida, mensajería asíncrona y un inventario replicado.
 
-## 1. Descripción
+La implementación utiliza Go, gRPC, RabbitMQ, MongoDB Replica Set, Docker Compose y Tailscale.
 
-**Taller 1 — Coordinación y datos del sistema:** elección de coordinador
-(Bully), inventario replicado (CPU, memoria, ancho de banda), detección de
-conflictos con vectores de versión y experimento de partición de red.
+## Descripción
 
-**Taller 2 — Integración, mensajería y transacciones:** comunicación gRPC
-entre agentes y coordinador, mensajería asíncrona con RabbitMQ, orden causal
-con relojes de Lamport y asignación transaccional con patrón Saga.
+Cada nodo de borde reporta recursos como CPU, memoria y ancho de banda. Los nodos se comunican mediante gRPC, publican eventos en RabbitMQ y mantienen su estado en MongoDB.
 
-## 2. Arquitectura
+Uno de los nodos asume dinámicamente el rol de coordinador mediante el algoritmo Bully. El coordinador consume eventos, coordina asignaciones y mantiene la metadata compartida. Los eventos utilizan relojes lógicos de Lamport para conservar el orden causal.
 
-| Nodo  | Rol                                             | IP Tailscale   | RAM  |
-| ----- | ----------------------------------------------- | -------------- | ---- |
-| nodo1 | Agente / posible coordinador                    | 100.88.227.26  | 2 GB |
-| nodo2 | Agente / posible coordinador                    | 100.70.53.0    | 2 GB |
-| nodo3 | Agente / Coordinador / RabbitMQ / MongoDB       | 100.114.102.71 | 3 GB |
+El sistema también incluye detección de fallos mediante heartbeats, replicación del inventario y compensación de operaciones mediante el patrón Saga.
 
-Cada nodo ejecuta un proceso Go con: servicio gRPC de elección y heartbeats,
-servicio gRPC del agente (Reserve, Release, NotifyAllocation), publicador y
-consumidor RabbitMQ, reloj de Lamport, persistencia en MongoDB y orquestador
-de Saga.
+## Alcance
 
-**Colas RabbitMQ:** `metrics`, `allocations`, `failover`.
+El proyecto incluye:
 
-## 3. Requisitos
+- Tres nodos Go ejecutándose en máquinas virtuales Linux.
+- Elección dinámica de coordinador.
+- Comunicación síncrona mediante gRPC.
+- Mensajería asíncrona mediante RabbitMQ.
+- Inventario replicado con MongoDB Replica Set.
+- Orden causal con relojes de Lamport.
+- Gestión de conflictos mediante vectores de versión.
+- Pruebas de caída de nodo y partición de red.
+- Despliegue mediante Docker Compose.
 
-- Ubuntu Server 26.04.1 LTS o Debian 13 (sin GUI)
-- Tailscale (red privada entre las VMs)
-- Docker Engine y Docker Compose plugin v2
-- Acceso SSH por clave pública
+El broker RabbitMQ se ejecuta en VM3. La configuración actual utiliza un broker único y no implementa fencing tokens para evitar split-brain durante una partición prolongada.
 
-## 4. Instalación y ejecución
+## Arquitectura
 
-La guía completa de dockerización está en [`docs/docker.md`](docs/docker.md).
+```text
+                  ┌──────────────────────┐
+                  │      RabbitMQ        │
+                  │      VM3 : 5672      │
+                  └──────────┬───────────┘
+                             │ AMQP
+          ┌──────────────────┼─────────────────┐
+          │                  │                 │
+     ┌────▼────┐        ┌────▼────┐       ┌────▼─────┐
+     │  VM1     │       │  VM2    │       │  VM3     │
+     │ node_1   │◄─────►│ node_2  │◄─────►│ node_3   │
+     │ Go       │ gRPC  │ Go      │ gRPC  │ Go       │
+     │ MongoDB  │       │ MongoDB │       │ MongoDB  │
+     └──────────┘       └─────────┘       └────┬─────┘
+                                               │
+                                      ┌─────────▼───────────┐
+                                      │ MongoDB Replica Set │
+                                      │      rs-grupo       │
+                                      └─────────────────────┘
+```
 
-### 4.1 Preparar configuración por VM
+Los tres nodos ejecutan la misma aplicación Go. El coordinador es un rol dinámico, no un proceso separado.
 
-    # VM 1:  cp .env.vm1 .env
-    # VM 2:  cp .env.vm2 .env
-    # VM 3 (Coordinador / broker / BD):  cp .env.vm3 .env
+## Componentes
 
-Variables principales: `[RABBITMQ_URL, MONGO_URI, NODE_ID, MANUAL_METRICS]`.
-
-| Variable | Descripción | Valor por defecto |
+| Componente | Tecnología | Función |
 |---|---|---|
-| `RABBITMQ_URL` | URL del broker | `[amqp://...@100.114.102.71:5672/]` |
-| `MONGO_URI` | URI de MongoDB | `[mongodb://100.114.102.71:27017]` |
-| `NODE_ID` | Identificador del nodo | `[node-1 / node-2 / node-3]` |
-| `MANUAL_METRICS` | `true` desactiva las métricas periódicas (para pruebas) | `false` |
+| Nodos de borde | Go | Reportan recursos, reciben órdenes y ejecutan operaciones |
+| Comunicación | gRPC / Protobuf | Elección, heartbeats y operaciones entre nodos |
+| Coordinación | Algoritmo Bully | Elige el coordinador disponible con mayor identificador |
+| Reloj lógico | Lamport | Ordena eventos y operaciones distribuidas |
+| Broker | RabbitMQ | Transporta eventos y desacopla productores y consumidores |
+| Persistencia | MongoDB Replica Set | Replica inventario, metadata y estados |
+| Despliegue | Docker Compose | Ejecuta los servicios en las VM |
+| Red | Tailscale | Conecta las máquinas mediante una red privada |
 
-### 4.2 Levantar los servicios
+## Topología
 
-    sudo bash scripts/levantar_vm.sh 1 --build -d   # nodo 1
-    sudo bash scripts/levantar_vm.sh 2 --build -d   # nodo 2
-    sudo bash scripts/levantar_vm.sh 3 --build -d   # nodo 3 (+ RabbitMQ + MongoDB)
+| VM | IP Tailscale | Nodo | Servicios |
+|---|---|---|---|
+| VM1 | `100.110.214.118` | `node_1` | `sd-mongod`, `sd-nodo` |
+| VM2 | `100.124.47.95` | `node_2` | `sd-mongod`, `sd-nodo` |
+| VM3 | `100.88.34.28` | `node_3` | `sd-mongod`, `sd-rabbitmq`, `mongo-init`, `sd-nodo` |
 
-> **Estado de Docker Compose (Taller 2):** el `docker-compose.yml` integrado
-> de todos los componentes está pendiente de integración desde otra rama.
+Estado inicial esperado:
 
-### 4.3 Documentación de apoyo
+```text
+node_1 -> AGENT, ONLINE
+node_2 -> AGENT, ONLINE
+node_3 -> COORDINATOR, ONLINE
+active_coordinator -> node_3
+```
 
-- [`docs/docker.md`](docs/docker.md) · Guía de Docker
-- [`docs/guia_ssh_tailscale.md`](docs/guia_ssh_tailscale.md) · SSH y Tailscale
-- [`docs/comandos.md`](docs/comandos.md) · Comandos del taller
-- [`docs/como_usar.md`](docs/como_usar.md) · Uso de scripts
+## Puertos
 
-## 5. Uso de la API y pruebas
+| Puerto | Uso |
+|---:|---|
+| `22` | SSH |
+| `5000` | gRPC y heartbeats |
+| `27017` | MongoDB |
+| `5672` | RabbitMQ AMQP |
+| `15672` | RabbitMQ Management |
 
-### 5.1 Reportar una métrica
-    curl -X POST http://[IP:PUERTO]/[ruta-metricas] -H "Content-Type: application/json" -d '[JSON]'
+Los contenedores utilizan `network_mode: host`, por lo que estos puertos pertenecen directamente a cada VM.
 
-### 5.2 Solicitar una asignación (inicia la Saga)
-    curl -X POST http://[IP:PUERTO]/[ruta-asignacion] -H "Content-Type: application/json" -d '[JSON]'
+## Mensajería
 
-### 5.3 Pruebas del Taller 2
-- **E3 — Flujo completo:** POST de asignación y verificación de la Saga en `COMPLETED`.
-- **E4 — Falla en el paso 2:** forzar el error con `collMod` sobre `allocations` y verificar `COMPENSATED`.
-- **E5 — Desconexión del broker:** detener y restablecer el nodo 3 y verificar la reconexión.
-- **Orden de Lamport:** con `MANUAL_METRICS=true`, publicar eventos concurrentes desde dos nodos.
+RabbitMQ se ejecuta en VM3 y utiliza las colas:
 
-### 5.4 Pruebas del Taller 1
-    sudo docker exec -it sd-mongod mongosh inventory --quiet --eval "db.nodes.find().pretty()"
-    sudo ./scripts/particion/aislar.sh --interface tailscale0 --grpc-port 5000 --mongo-port 27017
-    sudo ./scripts/particion/reconectar.sh
+```text
+metrics
+allocations
+failover
+```
 
-## 6. Decisiones técnicas
+El flujo general es:
 
-- Algoritmo de elección: `docs/decisiones/ADR-001-algoritmo-eleccion.md`
-- Base de datos: `docs/decisiones/ADR-002-base-de-datos.md`
-- Regla de conflictos: `docs/decisiones/ADR-003-regla-conflictos.md`
-- Mensajería y Saga: `[ADR-004 si lo crean]`
+1. Un nodo reporta sus recursos y publica un evento.
+2. El coordinador consume el evento desde RabbitMQ.
+3. El coordinador valida y ejecuta la asignación mediante gRPC.
+4. El resultado se replica en MongoDB.
+5. Si una etapa falla, la Saga ejecuta la compensación correspondiente.
+6. El evento y la operación se registran con su información de Lamport.
 
-## 7. Bibliotecas de terceros
+## Base de datos
 
-| Biblioteca | Versión | Uso | Licencia |
-| ---------- | ------- | --- | -------- |
-| google.golang.org/grpc | v1.76.0 | Comunicación síncrona entre nodos | Apache-2.0 |
-| google.golang.org/protobuf | v1.36.6 | Contratos `.proto` | BSD-3-Clause |
-| go.mongodb.org/mongo-driver/v2 | v2.4.0 | Persistencia en MongoDB | Apache-2.0 |
-| github.com/rabbitmq/amqp091-go | v1.17.0 | Cliente AMQP para RabbitMQ | BSD-2-Clause |
+MongoDB utiliza el Replica Set:
 
-Dependencias indirectas (compresión, autenticación SCRAM y utilidades
-`golang.org/x/*`): ver `go.mod`.
+```text
+rs-grupo
+```
 
-## 8. Normas cumplidas
+Miembros:
 
-Código propio; bibliotecas de terceros citadas arriba; sin servicios en la
-nube de pago ni VPS; sin claves privadas en el repositorio; solo máquinas del
-grupo conectadas por Tailscale.
+```text
+100.110.214.118:27017
+100.124.47.95:27017
+100.88.34.28:27017
+```
+
+El inventario se encuentra en la base `inventory`. La colección `nodes` almacena el estado y rol de cada nodo. El documento `cluster_metadata` registra el coordinador activo.
+
+Consulta rápida del inventario:
+
+```bash
+sudo docker exec sd-mongod mongosh inventory --quiet --eval \
+  "db.nodes.find().sort({_id:1}).pretty()"
+```
+
+Consulta del Replica Set:
+
+```bash
+sudo docker exec sd-mongod mongosh --quiet --eval \
+  "rs.status().members.map(m => ({name:m.name,state:m.stateStr,health:m.health}))"
+```
+
+## Requisitos
+
+- Ubuntu Server 26.04.1 LTS o Debian 13.
+- Docker Engine y Docker Compose v2.
+- Tailscale conectado entre las VM.
+- SSH mediante clave pública.
+- Go para desarrollo local.
+- RabbitMQ y MongoDB ejecutándose mediante Docker.
+
+## Ejecución
+
+Clonar el repositorio en cada VM y configurar el nodo correspondiente. Después levantar el perfil de Docker asignado:
+
+```bash
+sudo docker compose --profile nodo1 up -d --build
+sudo docker compose --profile nodo2 up -d --build
+sudo docker compose --profile nodo3 up -d --build
+```
+
+También puede utilizarse:
+
+```bash
+bash scripts/levantar_vm.sh 1 --build -d
+bash scripts/levantar_vm.sh 2 --build -d
+bash scripts/levantar_vm.sh 3 --build -d
+```
+
+Verificar los contenedores:
+
+```bash
+sudo docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+```
+
+No ejecutar `docker compose down -v`, porque puede eliminar los volúmenes de MongoDB y RabbitMQ.
+
+## Pruebas de tolerancia a fallos
+
+### Caída del coordinador
+
+Detiene únicamente `sd-nodo` en VM3, valida la elección de `node_2` y recupera VM3:
+
+```bash
+bash scripts/demo/caida_nodo.sh 1_antes
+bash scripts/demo/caida_nodo.sh 2_tumbar
+bash scripts/demo/caida_nodo.sh 3_estado
+bash scripts/demo/caida_nodo.sh 4_recuperar
+bash scripts/demo/caida_nodo.sh 5_despues
+```
+
+### Partición de red
+
+Aísla VM1 bloqueando gRPC y MongoDB, mantiene SSH y RabbitMQ, y valida la reconexión:
+
+```bash
+bash scripts/demo/particion_red.sh 1_antes
+bash scripts/demo/particion_red.sh 2_aislar
+bash scripts/demo/particion_red.sh 3_estado
+bash scripts/demo/particion_red.sh 4_reconectar
+bash scripts/demo/particion_red.sh 5_despues
+```
+
+Las evidencias se almacenan en:
+
+```text
+evidencias/demo/caida-nodo/
+evidencias/demo/particion-red/
+```
+
+## Documentación relacionada
+
+- [`docs/arquitectura.md`](docs/arquitectura.md)
+- [`docs/consistencia.md`](docs/consistencia.md)
+- [`docs/comandos.md`](docs/comandos.md)
+- [`docs/decisiones/`](docs/decisiones/)
+- [`infra/`](infra/)
+- [`pruebas/caidaDeNodo.md`](pruebas/caidaDeNodo.md)
+- [`pruebas/particionDeRed.md`](pruebas/particionDeRed.md)
+- [`evidencias/demo/instruccionesScript.md`](evidencias/demo/instruccionesScript.md)
+- [`scripts/`](scripts/)
+
+## Licencias y seguridad
+
+El proyecto utiliza bibliotecas libres documentadas en `go.mod` y `go.sum`. Las claves privadas SSH, credenciales y archivos de configuración sensibles no deben subirse al repositorio. Los servicios se acceden mediante la red privada de Tailscale y no deben exponerse directamente a Internet.
