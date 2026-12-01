@@ -33,19 +33,19 @@ El broker RabbitMQ se ejecuta en VM3. La configuración actual utiliza un broker
 ```text
                               ┌──────────────────────┐
                               │      RabbitMQ        │
-                                          │      VM3 : 5672      │
+                              │      VM3 : 5672      │
                               └──────────┬───────────┘
                                          │ AMQP
                       ┌──────────────────┼─────────────────┐
                       │                  │                 │
-                 ┌────▼────┐        ┌────▼────┐       ┌────▼─────┐
+                 ┌────▼─────┐       ┌────▼────┐       ┌────▼─────┐
                  │  VM1     │       │  VM2    │       │  VM3     │
                  │ node_1   │◄─────►│ node_2  │◄─────►│ node_3   │
                  │ Go       │ gRPC  │ Go      │ gRPC  │ Go       │
                  │ MongoDB  │       │ MongoDB │       │ MongoDB  │
                  └──────────┘       └─────────┘       └────┬─────┘
                                                            │
-                                                  ┌─────────▼───────────┐
+                                                  ┌────────▼────────────┐
                                                   │ MongoDB Replica Set │
                                                   │      rs-grupo       │
                                                   └─────────────────────┘
